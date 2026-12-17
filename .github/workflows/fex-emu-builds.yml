@@ -1,0 +1,171 @@
+name: Build and Publish FEX-EMU ARM64
+
+on:
+  schedule:
+    - cron: '0 0 * * 1'
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04-arm
+
+    container:
+      image: gomasy/archlinuxarm:latest
+
+    outputs:
+      update: ${{ steps.check.outputs.update }}
+      version: ${{ steps.check.outputs.version }}
+
+    steps:
+      - name: Prepare dependencies
+        run: |
+          sed -i '/^\[options\]/a DisableSandboxFilesystem' /etc/pacman.conf
+          cat >> /etc/pacman.conf <<'EOF'
+          [vae555]
+          Server = https://raw.githubusercontent.com/Vae555/ArchlinuxArm-Prebuilts/main/$arch
+          SigLevel = Never
+          EOF
+          pacman -Syu --needed --noconfirm base-devel git curl jq sudo pacman-contrib namcap
+
+      - name: Check Version
+        id: check
+        run: |
+          UPSTREAM=$(curl -fsSG 'https://api.launchpad.net/1.0/~fex-emu/+archive/ubuntu/fex' \
+            --data-urlencode 'ws.op=getPublishedBinaries' \
+            --data-urlencode 'binary_name=fex-emu-armv8.0' \
+            --data-urlencode 'exact_match=true' \
+            --data-urlencode 'status=Published' \
+            --data-urlencode 'distro_arch_series=https://api.launchpad.net/1.0/ubuntu/resolute/arm64' \
+            --data-urlencode 'order_by_date=true' | jq -r '.entries[0].binary_package_version // empty')
+
+          CURRENT=$(pacman -Si vae555/fex-emu-armv8.0-bin 2>/dev/null | awk '/^Version/ {print $3}' || true)
+
+          echo "Upstream: ${UPSTREAM%~r},Current: ${CURRENT:-Not published}"
+
+          if [[ -z "$UPSTREAM" ]]; then
+            echo "Failed to get upstream version!"
+            exit 1
+          fi
+
+          if [[ -z "$CURRENT" || "${UPSTREAM%~r}" != "$CURRENT" ]]; then
+            UPDATE=true && echo "New version detected. Starting build!"
+          else
+            UPDATE=false && echo "Version unchanged. Skipping build."
+          fi
+
+          echo "update=$UPDATE" >> "$GITHUB_OUTPUT"
+          echo "version=$UPSTREAM" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.update == 'true'
+    runs-on: ubuntu-24.04-arm
+
+    container:
+      image: gomasy/archlinuxarm:latest
+
+    steps:
+      - name: Prepare dependencies
+        run: |
+          sed -i '/^\[options\]/a DisableSandboxFilesystem' /etc/pacman.conf
+          pacman -Syu --needed --noconfirm base-devel git wget sudo pacman-contrib namcap
+
+      - name: Install paru-bin
+        run: |
+          PARU_URL=$(wget -qO- https://api.github.com/repos/Morganamilo/paru/releases/latest | grep -o 'https://[^"]*aarch64.tar.zst' | head -n 1)
+          wget -O paru.tar.zst "$PARU_URL"
+          tar -I zstd -xf paru.tar.zst
+          install -Dm755 paru /usr/bin/paru
+
+      - name: Install debtap
+        run: |
+          useradd -m builder
+          printf 'builder ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/builder
+          chmod 440 /etc/sudoers.d/builder
+          su - builder -c 'paru -S --needed --noconfirm debtap'
+          sed -i "/grep -E/s|grep -E .*2> /dev/null|grep -E '\\.files?(\\.[[:digit:]]{3})?$' 2> /dev/null|" /usr/bin/debtap
+          for i in {1..5}; do
+            echo "debtap -u attempt $i/5"
+            if debtap -u; then
+              echo "debtap database update succeeded"
+              break
+            fi
+            if [ "$i" -eq 5 ]; then
+              echo "debtap database update failed after 5 attempts"
+              exit 1
+            fi
+            echo "Update failed, retrying in 10 seconds..."
+            sleep 10
+          done
+
+      - name: Set package variables
+        run: |
+          echo "BASE=https://launchpad.net/~fex-emu/+archive/ubuntu/fex/+files" >> "$GITHUB_ENV"
+          echo "VERSION=${{ needs.check.outputs.version }}" >> "$GITHUB_ENV"
+
+      - name: Convert fex-emu-armv8.0
+        run: |
+          wget "$BASE/fex-emu-armv8.0_${VERSION}_arm64.deb" && debtap -QP "fex-emu-armv8.0_${VERSION}_arm64.deb"
+
+          sed -i "/^groups=('')$/d" "fex-emu-armv8.0-bin-PKGBUILD/PKGBUILD"
+          sed -i "s|PUT_FULL_URL_FOR_DOWNLOADING_DEB_PACKAGE_HERE|$BASE/fex-emu-armv8.0_${VERSION}_arm64.deb|" "fex-emu-armv8.0-bin-PKGBUILD/PKGBUILD"
+          sed -i '/install -D -m644 "usr\/share\/doc\/fex-emu-armv8.0\/copyright"/c\        if [[ -f "${pkgdir}/usr/share/doc/fex-emu-armv8.0/copyright" ]]; then install -D -m644 "${pkgdir}/usr/share/doc/fex-emu-armv8.0/copyright" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"; fi' fex-emu-armv8.0-bin-PKGBUILD/PKGBUILD
+          sed -i "s/\\bfuse\\b/fuse3/g" "fex-emu-armv8.0-bin-PKGBUILD/PKGBUILD"
+
+          chown -R builder:builder "fex-emu-armv8.0-bin-PKGBUILD"
+          su - builder -c "cd '$GITHUB_WORKSPACE/fex-emu-armv8.0-bin-PKGBUILD' && makepkg -sf --noconfirm"
+
+          pacman -U --noconfirm "$GITHUB_WORKSPACE"/fex-emu-armv8.0-bin-PKGBUILD/*.pkg.tar.*
+
+      - name: Convert fex-emu-binfmt32
+        run: |
+          wget "$BASE/fex-emu-binfmt32_${VERSION}_arm64.deb" && debtap -QP "fex-emu-binfmt32_${VERSION}_arm64.deb"
+
+          sed -i "/^groups=('')$/d" "fex-emu-binfmt32-PKGBUILD/PKGBUILD"
+          sed -i "s|PUT_FULL_URL_FOR_DOWNLOADING_DEB_PACKAGE_HERE|$BASE/fex-emu-binfmt32_${VERSION}_arm64.deb|" "fex-emu-binfmt32-PKGBUILD/PKGBUILD"
+          sed -i '/install -D -m644 "usr\/share\/doc\/fex-emu-binfmt32\/copyright"/c\        if [[ -f "${pkgdir}/usr/share/doc/fex-emu-binfmt32/copyright" ]]; then install -D -m644 "${pkgdir}/usr/share/doc/fex-emu-binfmt32/copyright" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"; fi' fex-emu-binfmt32-PKGBUILD/PKGBUILD
+          sed -i "s/'xmake'//g" "fex-emu-binfmt32-PKGBUILD/PKGBUILD"
+          sed -i "s/service systemd-binfmt restart/systemctl restart systemd-binfmt.service 2>\\/dev\\/null || true/g" "fex-emu-binfmt32-PKGBUILD/fex-emu-binfmt32.install"
+
+          chown -R builder:builder "fex-emu-binfmt32-PKGBUILD"
+          su - builder -c "cd '$GITHUB_WORKSPACE/fex-emu-binfmt32-PKGBUILD' && makepkg -sf --noconfirm"
+
+      - name: Convert fex-emu-binfmt64
+        run: |
+          wget "$BASE/fex-emu-binfmt64_${VERSION}_arm64.deb" && debtap -QP "fex-emu-binfmt64_${VERSION}_arm64.deb"
+
+          sed -i "/^groups=('')$/d" "fex-emu-binfmt64-PKGBUILD/PKGBUILD"
+          sed -i "s|PUT_FULL_URL_FOR_DOWNLOADING_DEB_PACKAGE_HERE|$BASE/fex-emu-binfmt64_${VERSION}_arm64.deb|" "fex-emu-binfmt64-PKGBUILD/PKGBUILD"
+          sed -i '/install -D -m644 "usr\/share\/doc\/fex-emu-binfmt64\/copyright"/c\        if [[ -f "${pkgdir}/usr/share/doc/fex-emu-binfmt64/copyright" ]]; then install -D -m644 "${pkgdir}/usr/share/doc/fex-emu-binfmt64/copyright" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"; fi' fex-emu-binfmt64-PKGBUILD/PKGBUILD
+          sed -i "s/'xmake'//g" "fex-emu-binfmt64-PKGBUILD/PKGBUILD"
+          sed -i "s/service systemd-binfmt restart/systemctl restart systemd-binfmt.service 2>\\/dev\\/null || true/g" "fex-emu-binfmt64-PKGBUILD/fex-emu-binfmt64.install"
+
+          chown -R builder:builder "fex-emu-binfmt64-PKGBUILD"
+          su - builder -c "cd '$GITHUB_WORKSPACE/fex-emu-binfmt64-PKGBUILD' && makepkg -sf --noconfirm"
+
+      - name: Checkout Prebuilt Repository
+        uses: actions/checkout@v4
+        with:
+          repository: Vae555/ArchlinuxArm-Prebuilts
+          ref: main
+          token: ${{ secrets.PREBUILTS_TOKEN }}
+          path: prebuilts
+
+      - name: Publish Packages
+        run: |
+          DEST="$GITHUB_WORKSPACE/prebuilts/aarch64"
+          ARMV8="$GITHUB_WORKSPACE/fex-emu-armv8.0-bin-PKGBUILD"
+          BINFMT32="$GITHUB_WORKSPACE/fex-emu-binfmt32-PKGBUILD"
+          BINFMT64="$GITHUB_WORKSPACE/fex-emu-binfmt64-PKGBUILD"
+          rm -f "$DEST"/fex-emu-armv8.0*.pkg.tar.* && cp "$ARMV8"/fex-emu-armv8.0*.pkg.tar.* "$DEST"/
+          rm -f "$DEST"/fex-emu-binfmt32*.pkg.tar.* && cp "$BINFMT32"/fex-emu-binfmt32*.pkg.tar.* "$DEST"/
+          rm -f "$DEST"/fex-emu-binfmt64*.pkg.tar.* && cp "$BINFMT64"/fex-emu-binfmt64*.pkg.tar.* "$DEST"/
+          cd "$DEST"
+          repo-add vae555.db.tar.gz *.pkg.tar.*
+          cp -L vae555.db vae555.db.tmp && mv -f vae555.db.tmp vae555.db
+          cp -L vae555.files vae555.files.tmp && mv -f vae555.files.tmp vae555.files
+          cd "$GITHUB_WORKSPACE/prebuilts"
+          git config commit.gpgsign false
+          git config user.name "github-actions[bot]" && git config user.email "41898282+users.noreply.github.com"
+          git add aarch64 && git commit -m "Update FEX-EMU ARM64 packages" || true
+          git push origin main
